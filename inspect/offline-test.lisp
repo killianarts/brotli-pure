@@ -6,9 +6,9 @@
 ;;;;      & 11, windows 10 & 22); each must decode byte-for-byte to <name>.raw.
 ;;;;      These exercise compressed meta-blocks — prefix codes, context maps,
 ;;;;      the distance ring buffer, and the static dictionary + transforms.
-;;;;   2. SELF round-trip: our encoder's output (stored meta-blocks) must decode
-;;;;      back to the original; it is independently confirmed reference-decodable
-;;;;      by node + python brotli (see inspect/differential.sh).
+;;;;   2. SELF round-trip: our entropy-coding encoder's output (LZ77 + Huffman)
+;;;;      must decode back to the original; it is independently confirmed
+;;;;      reference-decodable by node + python brotli (see inspect/differential.sh).
 (defpackage #:brotli-pure.test (:use #:cl) (:local-nicknames (#:br #:brotli-pure)) (:export #:run))
 (in-package #:brotli-pure.test)
 (defvar *p* 0) (defvar *f* 0)

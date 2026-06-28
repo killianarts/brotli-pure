@@ -7,7 +7,7 @@ A from-scratch **Brotli** codec in pure Common Lisp (no FFI) — for the web's
 **differential-tested byte-for-byte against the reference brotli** (python
 `brotli` / node `zlib`).
 
-## Status — complete decompressor ✅
+## Status — complete codec ✅ (decoder + entropy-coding encoder)
 
 `decompress` reads the full Brotli format (RFC 7932): the WBITS window header and
 the meta-block loop (ISLAST/ISLASTEMPTY, MNIBBLES/MLEN, metadata blocks);
@@ -32,11 +32,17 @@ HTML, sizes from 0 to 200 KB, qualities 0–11, window sizes 10–24 — all dec
 identically. A curated 44-vector subset is committed under `inspect/vectors/`
 and checked by the offline gate (so it needs no external tools to run).
 
-**Encoder** — `compress` emits a valid brotli stream of **uncompressed (stored)**
-meta-blocks: a correct, reference-decodable container (verified by both node and
-python brotli) but with no entropy coding. A ratio-competitive compressed encoder
-(prefix-code construction, match finding) is future work — decoding (reading what
-the web and other tools send) was the priority.
+**Encoder** ✅ — `compress` is a real entropy-coding compressor: a greedy
+hash-chain **LZ77** match finder produces insert-and-copy commands, then
+**length-limited canonical Huffman** codes the literal / command / distance
+alphabets (with the "last distance" ring-buffer code for repeats); it falls back
+to a stored meta-block when entropy coding wouldn't shrink the data. Output is a
+standard brotli stream — **verified decodable by both node and python brotli**.
+**300-case fuzz** (zeros / random / text / structured / ramp, 0–400 KB): every
+output round-trips through our own decoder *and* the reference, and the ratio is
+competitive with reference quality-5. It uses a single literal/command/distance
+tree (no block splitting or context modeling), so it trades some ratio for
+simplicity; correctness and interop come first.
 
 ## Layout
 
@@ -47,7 +53,8 @@ src/
   huffman     canonical prefix codes: simple + complex (clcl + repeat coding)
   dict        static dictionary load + word-transform application
   decompress  compressed meta-block decoder (commands, contexts, distances)
-  brotli      stream framing, uncompressed meta-blocks, compress (stored)
+  brotli      stream framing, uncompressed meta-blocks, compress-stored
+  encode      compressed encoder: LZ77 + length-limited Huffman
 data/
   dictionary.bin   the brotli static dictionary (122,784 bytes), vendored
 inspect/
@@ -62,7 +69,7 @@ inspect/
 ```lisp
 (asdf:load-system "brotli-pure")
 (brotli-pure:decompress <octets of a br stream>)  ; => octets   (full decoder)
-(brotli-pure:compress   <octets>)                 ; => valid (stored) brotli
+(brotli-pure:compress   <octets>)                 ; => brotli stream (LZ77 + Huffman)
 ```
 
 ## License

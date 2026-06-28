@@ -3,7 +3,8 @@
                 Full decompressor: stream/meta-block framing, uncompressed +
                 compressed meta-blocks (canonical prefix codes, block types,
                 context maps, distance ring buffer, static dictionary + word
-                transforms).  Compressor emits stored meta-blocks.  The 122 KB
+                transforms).  Entropy-coding compressor (LZ77 + length-limited
+                Huffman) emits standard reference-decodable streams.  The 122 KB
                 static dictionary is vendored.  Tested vs the brotli reference."
   :version "0.0.1" :author "ynniv" :license "MIT"
   :depends-on ()
@@ -15,7 +16,8 @@
                              (:file "huffman")   ; canonical prefix (Huffman) codes: simple + complex
                              (:file "dict")      ; static dictionary load + transform application
                              (:file "decompress"); compressed meta-block decoder (commands/contexts/distances)
-                             (:file "brotli"))))   ; stream framing + uncompressed meta-blocks (+ dispatch)
+                             (:file "brotli")    ; stream framing + uncompressed meta-blocks (+ dispatch)
+                             (:file "encode"))))   ; compressed encoder (LZ77 + Huffman)
   :in-order-to ((test-op (test-op "brotli-pure/test"))))
 
 (defsystem "brotli-pure/test"

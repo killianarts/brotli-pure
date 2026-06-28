@@ -68,9 +68,10 @@ static dictionary span the whole stream."
 ;;; ---- compress (uncompressed/stored meta-blocks) -----------------------
 (defconstant +mlen-max+ #xFFFFFF)   ; 6 nibbles
 
-(defun compress (input)
-  "Encode INPUT as a valid brotli stream of uncompressed meta-blocks.
-Reference-decodable; stored (no actual compression)."
+(defun compress-stored (input)
+  "Encode INPUT as a valid brotli stream of uncompressed (stored) meta-blocks.
+Reference-decodable; no actual compression.  Used as the fallback when entropy
+coding would not shrink the data (see COMPRESS in encode.lisp)."
   (let* ((data (b:to-octets input)) (n (length data)) (w (b:make-bwr)))
     (write-wbits w 16)
     (if (zerop n)
