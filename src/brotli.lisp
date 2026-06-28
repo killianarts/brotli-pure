@@ -1,10 +1,10 @@
-;;;; src/brotli.lisp — Brotli stream framing + uncompressed meta-blocks.
+;;;; src/brotli.lisp — Brotli stream framing + the top-level codec entries.
 ;;;;
-;;;; Implemented: the window (WBITS) header, the meta-block loop, metadata
-;;;; meta-blocks (skipped), and UNCOMPRESSED (stored) meta-blocks both ways.
-;;;; Compressed meta-blocks (prefix codes / context maps / static dictionary)
-;;;; are staged — DECOMPRESS signals on them; the dictionary is vendored under
-;;;; data/ for that work.  Verified against the brotli reference (node/python).
+;;;; This file owns the window (WBITS) header, the meta-block loop (metadata,
+;;;; uncompressed, and dispatch to the compressed decoder in decompress.lisp),
+;;;; the per-stream distance ring buffer, and COMPRESS (stored meta-blocks).
+;;;; DECOMPRESS is a full RFC 7932 decoder; verified byte-for-byte against the
+;;;; brotli reference (node/python).
 (in-package #:brotli-pure)
 
 (define-condition brotli-error (error)
@@ -36,10 +36,14 @@
     (replace out src :start1 fp)))
 
 (defun decompress (input)
-  "Decode a brotli stream.  Returns OCTETS.  (Uncompressed meta-blocks only for
-now; compressed meta-blocks signal BROTLI-ERROR.)"
-  (let ((r (b:make-brd (b:to-octets input))) (out (%out)))
-    (read-wbits r)
+  "Decode a brotli stream (RFC 7932).  Returns OCTETS.  Handles uncompressed and
+compressed meta-blocks, plus metadata blocks; the distance ring buffer and the
+static dictionary span the whole stream."
+  (let* ((r (b:make-brd (b:to-octets input))) (out (%out))
+         (window (- (ash 1 (read-wbits r)) 16))
+         ;; distance ring buffer: 4 slots + rolling write index (slot 4),
+         ;; pre-seeded with 4 pushes so the initial last distances are 16,15,11,4.
+         (rb (make-array 5 :initial-contents '(16 15 11 4 4))))
     (loop named blocks do
       (let ((islast (b:rbit r)))
         (when (and (= islast 1) (= (b:rbit r) 1)) (return-from blocks))   ; ISLAST + ISLASTEMPTY
@@ -54,9 +58,11 @@ now; compressed meta-blocks signal BROTLI-ERROR.)"
             (t
              (let ((mlen (1+ (b:rbits r (* 4 (+ mnib 4))))))
                (cond
-                 ((= islast 1) (berr "compressed meta-blocks not yet supported"))
-                 ((= (b:rbit r) 1) (b:r-align r) (%append out (b:r-bytes r mlen)))   ; ISUNCOMPRESSED
-                 (t (berr "compressed meta-blocks not yet supported")))))))))
+                 ;; ISUNCOMPRESSED bit is present only for non-last meta-blocks
+                 ((and (= islast 0) (= (b:rbit r) 1))
+                  (b:r-align r) (%append out (b:r-bytes r mlen)))
+                 (t (decode-compressed-meta-block r out mlen window rb)))))))
+        (when (= islast 1) (return-from blocks))))
     (b:to-octets out)))
 
 ;;; ---- compress (uncompressed/stored meta-blocks) -----------------------
