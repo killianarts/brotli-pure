@@ -29,7 +29,7 @@ for kind in ("zeros","random","text","ramp"):
                 open(f"{d}/r{i}.raw","wb").write(data); i+=1
 print("ref vectors:", i)
 PY
-sbcl --non-interactive \
+"${LISP:-sbcl}" --non-interactive \
   --eval '(handler-bind ((warning (function muffle-warning))) (asdf:load-system "brotli-pure"))' \
   --eval "(in-package :brotli-pure)" \
   --eval "(let ((ok 0) (f 0))
@@ -44,7 +44,7 @@ sbcl --non-interactive \
             (when (plusp f) (uiop:quit 1)))"
 
 # ---- (b) we encode -> reference decodes --------------------------------------
-sbcl --non-interactive \
+"${LISP:-sbcl}" --non-interactive \
   --eval '(handler-bind ((warning (function muffle-warning))) (asdf:load-system "brotli-pure"))' \
   --eval "(in-package :brotli-pure)" \
   --eval "(dotimes (i 6) (let* ((len (* i i 5000)) (v (make-array len :element-type '(unsigned-byte 8)))) (dotimes (j len) (setf (aref v j) (mod (* j 7) 256))) (with-open-file (s (format nil \"$tmp/c~d.br\" i) :direction :output :element-type '(unsigned-byte 8)) (write-sequence (compress v) s)) (with-open-file (s (format nil \"$tmp/c~d.raw\" i) :direction :output :element-type '(unsigned-byte 8)) (write-sequence v s))))"

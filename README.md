@@ -60,8 +60,9 @@ data/
 inspect/
   vectors/           reference brotli streams (.br) + originals (.raw)
   offline-test.lisp  the gate: decode vs reference + self round-trip
-  differential.sh    cross-check both directions vs node + python brotli
-  run-all.sh
+  differential.sh    cross-check both directions vs node + python brotli (by hand)
+bin/
+  test               the offline gate
 ```
 
 ## Use
@@ -72,6 +73,17 @@ inspect/
 (brotli-pure:compress   <octets>)                 ; => brotli stream (LZ77 + Huffman)
 ```
 
+## Tests
+
+```sh
+bin/test                  # the offline gate: 44 reference vectors + round trips; about a second
+inspect/differential.sh   # by hand: 240 fresh reference streams, and ours through node + python
+```
+
+`bin/test` is a Lisp file that runs on `$LISP` (default `sbcl`): `LISP=modus bin/test`.
+It needs nothing outside this repo. `inspect/differential.sh` needs python's
+`brotli` module and node, so it stays out of `bin/test` and CI.
+
 ## License
 
-MIT.
+MIT, see [LICENSE](LICENSE).
