@@ -1,6 +1,6 @@
 ;;;; inspect/offline-test.lisp — brotli-pure offline gate.
 ;;;;
-;;;; Four parts, no external tools needed at run time:
+;;;; Five parts, no external tools needed at run time:
 ;;;;   1. DECODE vs the reference: inspect/vectors/<name>.qNwM.br are real brotli
 ;;;;      streams produced by the reference encoder (python brotli, qualities 5
 ;;;;      & 11, windows 10 & 22); each must decode byte-for-byte to <name>.raw.
@@ -13,6 +13,8 @@
 ;;;;      empty last meta-block, decodes to the input so far.
 ;;;;   4. Prefix-code descriptions: code lengths written with the 16/17 repeat
 ;;;;      codes read back, through the decoder's reader, as the same code.
+;;;;   5. Simple prefix codes: trees of 1 to 4 symbols, in both 4-symbol
+;;;;      shapes, read back through the decoder's reader.
 (defpackage #:brotli-pure.test (:use #:cl) (:local-nicknames (#:br #:brotli-pure)) (:export #:run))
 (in-package #:brotli-pure.test)
 (defvar *p* 0) (defvar *f* 0)
@@ -207,6 +209,56 @@ read them back with the decoder's reader: the same canonical code?"
                                  (setf x (mod (+ (* x 1103515245) 12345) 2147483648)
                                        (aref v i) (+ 30 (mod (ash x -16) 200))))))))
 
+(defun tree-round-trips-p (freqs size &optional expect-nsym)
+  "Write the encoder tree for FREQS with WRITE-ETREE and read it back with
+READ-PREFIX-CODE.  True when the decoder gets the same code and, given
+EXPECT-NSYM, the description is a simple code of that many symbols."
+  (let* ((et (br::build-etree freqs size 15))
+         (w (brotli-pure.bitio:make-bwr)))
+    (br::write-etree w et size)
+    (brotli-pure.bitio:wbits w 0 8)
+    (let* ((bytes (brotli-pure.bitio:to-octets (brotli-pure.bitio:bwr-out w)))
+           (got (br::read-prefix-code (brotli-pure.bitio:make-brd bytes) size)))
+      (and (or (null expect-nsym)
+               (and (= 1 (ldb (byte 2 0) (aref bytes 0)))                 ; HSKIP = 1: simple
+                    (= (1- expect-nsym) (ldb (byte 2 2) (aref bytes 0))))) ; NSYM - 1
+           (if (br::etree-single et)
+               (eql (br::huff-single got) (br::etree-single et))
+               (let ((want (br::build-huff (br::etree-lengths et) size)))
+                 (and (equalp (br::huff-count got) (br::huff-count want))
+                      (equalp (br::huff-symbol got) (br::huff-symbol want)))))))))
+
+(defun test-simple-codes ()
+  "Simple prefix codes: 1 to 4 symbols, both 4-symbol shapes."
+  (format t "~%simple prefix codes (1-4 symbols):~%")
+  (flet ((freqs (size alist) (let ((v (make-array size :initial-element 0)))
+                               (loop for (s . f) in alist do (setf (aref v s) f))
+                               v)))
+    (loop for size in '(256 704 64) do
+      (loop for (label nsym alist) in
+            `(("1 symbol" 1 ((5 . 9)))
+              ("2 symbols" 2 ((3 . 1) (,(- size 1) . 7)))
+              ("3 symbols (1,2,2)" 3 ((0 . 10) (17 . 3) (,(- size 2) . 4)))
+              ("4 symbols (2,2,2,2)" 4 ((1 . 5) (2 . 5) (40 . 5) (,(- size 1) . 5)))
+              ("4 symbols (1,2,3,3)" 4 ((9 . 40) (4 . 20) (30 . 7) (,(- size 3) . 6))))
+            do (ok (format nil "~a, alphabet ~d" label size)
+                   (ignore-errors (tree-round-trips-p (freqs size alist) size nsym))))))
+  (ok "5 symbols use a complex code"
+      (ignore-errors
+       (let ((v (make-array 256 :initial-element 0)))
+         (dolist (s '(1 2 3 4 5)) (setf (aref v s) s))
+         (tree-round-trips-p v 256))))
+  (flet ((rt (label data) (ok (format nil "~a (~d B)" label (length data))
+                              (ignore-errors (equalp (br:decompress (br:compress data)) data))))
+         (bytes-of (n syms) (lcg-octets 5 n (lambda (x) (nth (mod x (length syms)) syms)))))
+    (rt "2 distinct bytes" (bytes-of 3000 '(0 255)))
+    (rt "3 distinct bytes" (bytes-of 3000 '(10 20 200)))
+    (rt "4 distinct bytes, even" (bytes-of 3000 '(1 2 3 4)))
+    (rt "4 distinct bytes, skewed" (bytes-of 3000 '(65 65 65 65 66 66 67 68)))
+    (ok "stream of 2-4 symbol flushes"
+        (ignore-errors (stream-ok-p (list (bytes-of 200 '(97 98)) (bytes-of 300 '(97 98 99))
+                                          (bytes-of 400 '(1 2 3 4)) (bytes-of 50 '(120))))))))
+
 (defun run ()
   (setf *p* 0 *f* 0)
   (format t "~&=== brotli-pure offline gate ===~%")
@@ -214,6 +266,7 @@ read them back with the decoder's reader: the same canonical code?"
   (test-roundtrip)
   (test-stream)
   (test-code-lengths)
+  (test-simple-codes)
   (format t "~%=== ~d passed, ~d failed ===~%" *p* *f*)
   (when (plusp *f*) (error "brotli-pure: ~d failures" *f*))
   t)

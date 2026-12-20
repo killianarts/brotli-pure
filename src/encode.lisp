@@ -209,10 +209,38 @@ with runs of equal lengths in the repeat codes 16 and 17."
           (16 (b:wbits w (cdr token) 2))
           (17 (b:wbits w (cdr token) 3)))))))
 
+(defun simple-code-order (lengths size)
+  "When code LENGTHS (2-4 symbols) fit a simple prefix code (RFC 7932 section
+3.4), return (values symbols tree-select): the symbols in the order the
+decoder assigns lengths to them.  Otherwise NIL."
+  (let ((syms '()) (count 0))
+    (declare (type fixnum count))
+    (dotimes (s size)
+      (when (plusp (aref lengths s))
+        (when (> (incf count) 4) (return-from simple-code-order nil))
+        (push s syms)))
+    (setf syms (nreverse syms))
+    (when (<= 2 count 4)
+      (let* ((sorted (stable-sort (copy-list syms) #'< :key (lambda (s) (aref lengths s))))
+             (shape (mapcar (lambda (s) (aref lengths s)) sorted)))
+        (cond ((equal shape '(1 1)) (values sorted nil))
+              ((equal shape '(1 2 2)) (values sorted nil))
+              ((equal shape '(2 2 2 2)) (values sorted 0))
+              ((equal shape '(1 2 3 3)) (values sorted 1)))))))
+
 (defun write-etree (w et size)
   (if (etree-single et)
       (progn (b:wbits w 1 2) (b:wbits w 0 2) (b:wbits w (etree-single et) (alphabet-bits size)))
-      (write-complex-code w (etree-lengths et) size)))
+      (multiple-value-bind (syms tree-select) (simple-code-order (etree-lengths et) size)
+        (if syms
+            ;; A simple code: HSKIP = 1, NSYM - 1, the symbols, and for four
+            ;; symbols the tree-select bit.  It costs a few bits where a
+            ;; complex code costs its whole code-length description.
+            (progn (b:wbits w 1 2)
+                   (b:wbits w (1- (length syms)) 2)
+                   (dolist (s syms) (b:wbits w s (alphabet-bits size)))
+                   (when tree-select (b:wbits w tree-select 1)))
+            (write-complex-code w (etree-lengths et) size)))))
 
 ;;; ---- command / distance code computation ------------------------------
 
