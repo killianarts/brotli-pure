@@ -25,7 +25,7 @@
 ;;;; the window grows the buffer for that flush only.
 ;;;;
 ;;;; Memory per encoder: a buffer of up to twice the window, plus a hash
-;;;; table of 2^HASH-BITS fixnums.
+;;;; table of HASH-WAYS * 2^HASH-BITS fixnums.
 
 (in-package #:brotli-pure)
 
@@ -38,7 +38,10 @@
   (buf (make-array 0 :element-type '(unsigned-byte 8)) :type b:octets)
   (fill 0 :type fixnum)
   (base 0 :type fixnum)
+  ;; Stream positions of 4-byte sequences: HASH-WAYS per hash, the latest
+  ;; first; -1 for none.
   (hash-bits 12 :type (integer 8 20))
+  (hash-ways 2 :type (member 1 2 4))
   (table nil :type (or null (simple-array fixnum (*))))
   (position 0 :type fixnum)
   ;; The decoder's last four distances, laid out as DECOMPRESS keeps them:
@@ -48,16 +51,21 @@
   (header-sent nil)
   (finished nil))
 
-(defun make-stream-encoder (&key (wbits 15) (hash-bits 12))
+(defun make-stream-encoder (&key (wbits 15) (hash-bits 12) (hash-ways 2))
   "A streaming encoder with a window of 2^WBITS - 16 bytes.  A decoder needs
-that much memory; 15 is a 32 KiB window."
+that much memory; 15 is a 32 KiB window.  The match finder keeps HASH-WAYS
+(1, 2 or 4) positions for each of 2^HASH-BITS hashes and takes the longest
+match among them: more ways find more matches, at some speed and 8 bytes a
+position."
   (check-type wbits (integer 10 24))
   (check-type hash-bits (integer 8 20))
+  (check-type hash-ways (member 1 2 4))
   (%make-stream-encoder :wbits wbits
                         :window (- (ash 1 wbits) 16)
                         :hash-bits hash-bits
-                        :table (make-array (ash 1 hash-bits) :element-type 'fixnum
-                                                             :initial-element -1)))
+                        :hash-ways hash-ways
+                        :table (make-array (* hash-ways (ash 1 hash-bits)) :element-type 'fixnum
+                                                                           :initial-element -1)))
 
 (defun %write-empty-metadata (w)
   "An empty metadata meta-block, then padding to a byte boundary: a flush."
@@ -88,33 +96,47 @@ meta-block after it starts on a byte."
 
 (defun %stream-lz77 (enc buf start end base)
   "Greedy LZ77 over BUF[START:END], where BUF[0:START] is history and BUF[0]
-is stream position BASE.  Returns commands as LZ77 does: (insert-len
-lit-start copy-len distance), lit-start an index into BUF."
+is stream position BASE.  Each hash keeps HASH-WAYS positions, the latest
+first, and the longest match among them wins.  Returns commands as LZ77
+does: (insert-len lit-start copy-len distance), lit-start an index into BUF."
   (declare (type b:octets buf) (type fixnum start end base) (optimize speed))
   (let* ((table (stream-encoder-table enc))
          (hash-bits (stream-encoder-hash-bits enc))
          (shift (- 32 hash-bits))
          (mask (1- (ash 1 hash-bits)))
          (window (stream-encoder-window enc))
+         (ways (stream-encoder-hash-ways enc))
          (cmds '()) (lit-start start) (p start) (last (- end 4)))
-    (declare (type (simple-array fixnum (*)) table) (type fixnum shift mask window lit-start p last))
+    (declare (type (simple-array fixnum (*)) table) (type fixnum shift mask window lit-start p last)
+             (type (integer 1 4) ways))
     (loop while (<= p last) do
-      (let* ((h (%stream-hash buf p shift mask))
-             (cand (aref table h))
+      (let* ((h (* ways (%stream-hash buf p shift mask)))
              (here (+ base p))
-             (c (- cand base)))
-        (declare (type fixnum h cand here c))
+             (c -1) (len 0))
+        (declare (type fixnum h here c len))
+        (dotimes (w ways)
+          (let* ((cand (aref table (+ h w))) (cc (- cand base)))
+            (declare (type fixnum cand cc))
+            (when (and (>= cand base) (< cc p) (<= (- here cand) window)
+                       (= (aref buf cc) (aref buf p)) (= (aref buf (+ cc 1)) (aref buf (+ p 1)))
+                       (= (aref buf (+ cc 2)) (aref buf (+ p 2))) (= (aref buf (+ cc 3)) (aref buf (+ p 3))))
+              (let ((l 4))
+                (declare (type fixnum l))
+                (loop while (and (< (+ p l) end) (= (aref buf (+ cc l)) (aref buf (+ p l))))
+                      do (incf l))
+                (when (> l len) (setf len l c cc))))))
+        (loop for w of-type fixnum from (1- ways) downto 1
+              do (setf (aref table (+ h w)) (aref table (+ h w -1))))
         (setf (aref table h) here)
-        (if (and (>= cand base) (< c p) (<= (- here cand) window)
-                 (= (aref buf c) (aref buf p)) (= (aref buf (+ c 1)) (aref buf (+ p 1)))
-                 (= (aref buf (+ c 2)) (aref buf (+ p 2))) (= (aref buf (+ c 3)) (aref buf (+ p 3))))
-            (let ((len 4))
-              (declare (type fixnum len))
-              (loop while (and (< (+ p len) end) (= (aref buf (+ c len)) (aref buf (+ p len))))
-                    do (incf len))
+        (if (>= c 0)
+            (progn
               (push (list (- p lit-start) lit-start len (- p c)) cmds)
               (loop for q of-type fixnum from (1+ p) below (min (+ p len) (1+ last))
-                    do (setf (aref table (%stream-hash buf q shift mask)) (+ base q)))
+                    do (let ((hh (* ways (%stream-hash buf q shift mask))))
+                         (declare (type fixnum hh))
+                         (loop for w of-type fixnum from (1- ways) downto 1
+                               do (setf (aref table (+ hh w)) (aref table (+ hh w -1))))
+                         (setf (aref table hh) (+ base q))))
               (incf p len)
               (setf lit-start p))
             (incf p))))
