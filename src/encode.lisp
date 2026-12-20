@@ -124,20 +124,60 @@ READ-CLCL): bits written in read order."
       (t (setf l (build-code-lengths clfreq 18 5))))
     l))
 
+(defun rle-tokens (lengths m)
+  "The code lengths LENGTHS[0..M] as tokens (CODE . EXTRA) for a complex
+prefix code: lengths 0-15 as themselves, runs with the repeat codes 16
+(repeat the previous nonzero length) and 17 (repeat zero), as the reference
+encoder writes them (BrotliWriteHuffmanTree)."
+  (let ((tokens '()) (previous 8) (i 0))
+    (labels ((emit (code extra) (push (cons code extra) tokens))
+             (run (code bits reps)
+               ;; Consecutive repeat codes compound, so the run is written
+               ;; most significant part first.
+               (let ((parts '()) (r (- reps 3)))
+                 (loop (push (cons code (logand r (1- (ash 1 bits)))) parts)
+                       (setf r (ash r (- bits)))
+                       (when (zerop r) (return))
+                       (decf r))
+                 (dolist (part parts) (push part tokens))))
+             (zeros (reps)
+               (when (= reps 11) (emit 0 0) (decf reps))
+               (if (< reps 3)
+                   (dotimes (k reps) (emit 0 0))
+                   (run 17 3 reps)))
+             (repeats (value reps)
+               (when (/= previous value) (emit value 0) (decf reps))
+               (when (= reps 7) (emit value 0) (decf reps))
+               (if (< reps 3)
+                   (dotimes (k reps) (emit value 0))
+                   (run 16 2 reps))))
+      (loop while (<= i m) do
+        (let* ((value (aref lengths i))
+               (reps (loop for k from i to m while (= (aref lengths k) value) count t)))
+          (if (zerop value)
+              (zeros reps)
+              (progn (repeats value reps) (setf previous value)))
+          (incf i reps))))
+    (nreverse tokens)))
+
 (defun write-complex-code (w lengths size)
-  "Write a complex prefix-code description for code LENGTHS (>= 2 symbols), with
-each symbol length emitted directly (no 16/17 repeats)."
+  "Write a complex prefix-code description for code LENGTHS (>= 2 symbols),
+with runs of equal lengths in the repeat codes 16 and 17."
   (b:wbits w 0 2)                                        ; KIND=0 -> complex, HSKIP=0
-  (let ((m (loop for s from (1- size) downto 0 when (plusp (aref lengths s)) return s))
-        (clfreq (make-array 18 :initial-element 0)))
-    (loop for s from 0 to m do (incf (aref clfreq (aref lengths s))))
+  (let* ((m (loop for s from (1- size) downto 0 when (plusp (aref lengths s)) return s))
+         (tokens (rle-tokens lengths m))
+         (clfreq (make-array 18 :initial-element 0)))
+    (dolist (token tokens) (incf (aref clfreq (car token))))
     (let* ((cll (clcl-lengths clfreq))
            (clcodes (canonical-codes cll 18))
            (lastL (loop for i from 17 downto 0
                         when (plusp (aref cll (aref +clcl-order+ i))) return i)))
       (loop for i from 0 to lastL do (write-clcl-len w (aref cll (aref +clcl-order+ i))))
-      (loop for s from 0 to m do
-        (emit-bits-msb w (aref clcodes (aref lengths s)) (aref cll (aref lengths s)))))))
+      (dolist (token tokens)
+        (emit-bits-msb w (aref clcodes (car token)) (aref cll (car token)))
+        (case (car token)
+          (16 (b:wbits w (cdr token) 2))
+          (17 (b:wbits w (cdr token) 3)))))))
 
 (defun write-etree (w et size)
   (if (etree-single et)

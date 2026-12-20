@@ -35,7 +35,8 @@ and checked by the offline gate (so it needs no external tools to run).
 **Encoder** ✅ — `compress` is a real entropy-coding compressor: a greedy
 hash-chain **LZ77** match finder produces insert-and-copy commands, then
 **length-limited canonical Huffman** codes the literal / command / distance
-alphabets (with the "last distance" ring-buffer code for repeats); it falls back
+alphabets (with the "last distance" ring-buffer code for repeats), and writes
+each code's lengths with the 16/17 repeat codes, as the reference does; it falls back
 to a stored meta-block when entropy coding wouldn't shrink the data. Output is a
 standard brotli stream — **verified decodable by both node and python brotli**.
 **300-case fuzz** (zeros / random / text / structured / ramp, 0–400 KB): every
