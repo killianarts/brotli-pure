@@ -13,6 +13,12 @@
 ;;;; its prefix codes to pay off, it goes as a stored (uncompressed)
 ;;;; meta-block, which is byte-aligned already.
 ;;;;
+;;;; The decoder's last four distances persist across meta-blocks, and the
+;;;; encoder tracks them: a recent distance goes as a short code, or with no
+;;;; distance symbol at all (command cells 0 and 1).  A stored meta-block
+;;;; leaves them unchanged, so the encoder keeps its updated copy only when
+;;;; the compressed meta-block goes out.
+;;;;
 ;;;; History and the bytes being compressed share one buffer that grows to at
 ;;;; most twice the window; a flush appends to it in place, and the last
 ;;;; window's bytes slide to its start when it is full.  A flush larger than
@@ -35,6 +41,10 @@
   (hash-bits 12 :type (integer 8 20))
   (table nil :type (or null (simple-array fixnum (*))))
   (position 0 :type fixnum)
+  ;; The decoder's last four distances, laid out as DECOMPRESS keeps them:
+  ;; four slots and a rolling write index.  They persist across meta-blocks.
+  (ring (make-array 5 :element-type 'fixnum :initial-contents '(16 15 11 4 4))
+   :type (simple-array fixnum (5)))
   (header-sent nil)
   (finished nil))
 
@@ -112,11 +122,83 @@ lit-start copy-len distance), lit-start an index into BUF."
       (push (list (- end lit-start) lit-start 0 0) cmds))
     (nreverse cmds)))
 
-(defun %compressed-meta-block (buf cmds n)
+(defun %ring-code (ring dist)
+  "The distance short code (0-15) whose distance is DIST, given the decoder's
+RING, or NIL."
+  (declare (type (simple-array fixnum (5)) ring) (type fixnum dist)
+           (optimize speed))
+  (let* ((idx (aref ring 4))
+         (last (aref ring (logand (+ idx 3) 3)))
+         (delta (- dist last)))
+    (declare (type fixnum idx last delta))
+    (cond ((zerop delta) 0)
+          ((= dist (aref ring (logand (+ idx 2) 3))) 1)
+          ((= dist (aref ring (logand (+ idx 1) 3))) 2)
+          ((= dist (aref ring (logand idx 3))) 3)
+          ;; Codes 4-9: the last distance -1, +1, -2, +2, -3, +3.
+          ((<= -3 delta 3) (+ 2 (* 2 (abs delta)) (if (plusp delta) 1 0)))
+          ;; Codes 10-15: the same around the second-to-last distance.
+          (t (let ((delta2 (- dist (aref ring (logand (+ idx 2) 3)))))
+               (declare (type fixnum delta2))
+               (when (<= -3 delta2 3)
+                 (+ 8 (* 2 (abs delta2)) (if (plusp delta2) 1 0))))))))
+
+(defun %ring-push (ring dist)
+  (declare (type (simple-array fixnum (5)) ring))
+  (setf (aref ring (logand (aref ring 4) 3)) dist)
+  (incf (aref ring 4)))
+
+(defun %plan-stream-commands (cmds ring)
+  "PLAN-COMMANDS for a stream: distances go as short codes against RING (the
+decoder's last four distances, updated in place as the decoder will), and a
+copy at the last distance with a short insert and copy goes in a command
+cell whose distance is implicit (cells 0 and 1).  Returns (values records
+litfreq cmdfreq distfreq)."
+  (let ((litfreq (make-array 256 :element-type 'fixnum :initial-element 0))
+        (cmdfreq (make-array 704 :element-type 'fixnum :initial-element 0))
+        (distfreq (make-array 64 :element-type 'fixnum :initial-element 0))
+        (data *cmpdata*)
+        (recs '()))
+    (declare (type b:octets data))
+    (dolist (c cmds)
+      (destructuring-bind (ins lit-start cpy dist) c
+        (declare (type fixnum ins lit-start cpy dist))
+        (loop for i of-type fixnum from lit-start below (+ lit-start ins)
+              do (incf (aref litfreq (aref data i))))
+        (multiple-value-bind (icode ixv ixb) (length-code ins +ins-base+ +ins-bits+)
+          (if (zerop cpy)
+              ;; The trailing insert: the meta-block ends before its copy.
+              (let ((csym (cmd-symbol icode 0)))
+                (incf (aref cmdfreq csym))
+                (push (make-cmdrec :ins ins :lit-start lit-start :cpy 0 :csym csym
+                                   :ixv ixv :ixb ixb :cxv 0 :cxb 0 :has-dist nil)
+                      recs))
+              (multiple-value-bind (ccode cxv cxb) (length-code cpy +cpy-base+ +cpy-bits+)
+                (let ((code (%ring-code ring dist)) (csym 0) (dcode 0) (dxv 0) (dxb 0) (has-dist t))
+                  (cond ((and (eql code 0) (< icode 8) (< ccode 16))
+                         (setf csym (+ (if (< ccode 8) 0 64) (ash icode 3) (logand ccode 7))
+                               has-dist nil))
+                        (code
+                         (setf csym (cmd-symbol icode ccode) dcode code)
+                         (unless (zerop code) (%ring-push ring dist)))
+                        (t
+                         (setf csym (cmd-symbol icode ccode))
+                         (multiple-value-setq (dcode dxv dxb) (encode-distance dist))
+                         (%ring-push ring dist)))
+                  (incf (aref cmdfreq csym))
+                  (when has-dist (incf (aref distfreq dcode)))
+                  (push (make-cmdrec :ins ins :lit-start lit-start :cpy cpy :csym csym
+                                     :ixv ixv :ixb ixb :cxv cxv :cxb cxb
+                                     :has-dist has-dist :dcode dcode :dxv dxv :dxb dxb)
+                        recs)))))))
+    (values (nreverse recs) litfreq cmdfreq distfreq)))
+
+(defun %compressed-meta-block (buf cmds n ring)
   "A compressed, non-last meta-block of N bytes from CMDS over BUF, then a
-flush, as octets."
+flush, as octets.  RING, the decoder's last distances before it, is updated
+in place to the decoder's state after it."
   (let ((w (b:make-bwr)) (*cmpdata* buf))
-    (multiple-value-bind (recs litf cmdf distf) (plan-commands cmds)
+    (multiple-value-bind (recs litf cmdf distf) (%plan-stream-commands cmds ring)
       (let ((lit (build-etree litf 256 15))
             (cmd (build-etree cmdf 704 15))
             (dist (build-etree distf 64 15)))
@@ -218,11 +300,14 @@ far decodes without waiting for more."
                     (start (stream-encoder-fill enc))
                     (cmds (progn (replace buf input :start1 start :start2 from :end2 (+ from count))
                                  (%stream-lz77 enc buf start (+ start count) (stream-encoder-base enc))))
-                    (compressed (%compressed-meta-block buf cmds count)))
-               (push (if (< (length compressed) (%stored-size count))
-                         compressed
-                         (%stored-meta-block buf start count))
-                     parts)
+                    ;; A stored meta-block leaves the decoder's distances as they
+                    ;; were, so the new ones count only if this one goes out.
+                    (ring (copy-seq (stream-encoder-ring enc)))
+                    (compressed (%compressed-meta-block buf cmds count ring)))
+               (if (< (length compressed) (%stored-size count))
+                   (progn (push compressed parts)
+                          (setf (stream-encoder-ring enc) ring))
+                   (push (%stored-meta-block buf start count) parts))
                (setf (stream-encoder-fill enc) (+ start count))
                (incf (stream-encoder-position enc) count)))
     (%stream-trim enc)

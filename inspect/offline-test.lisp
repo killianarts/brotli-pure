@@ -1,6 +1,6 @@
 ;;;; inspect/offline-test.lisp — brotli-pure offline gate.
 ;;;;
-;;;; Five parts, no external tools needed at run time:
+;;;; Six parts, no external tools needed at run time:
 ;;;;   1. DECODE vs the reference: inspect/vectors/<name>.qNwM.br are real brotli
 ;;;;      streams produced by the reference encoder (python brotli, qualities 5
 ;;;;      & 11, windows 10 & 22); each must decode byte-for-byte to <name>.raw.
@@ -15,6 +15,8 @@
 ;;;;      codes read back, through the decoder's reader, as the same code.
 ;;;;   5. Simple prefix codes: trees of 1 to 4 symbols, in both 4-symbol
 ;;;;      shapes, read back through the decoder's reader.
+;;;;   6. STREAM distance cache: short distance codes span meta-blocks, and a
+;;;;      stored meta-block leaves the decoder's last distances unchanged.
 (defpackage #:brotli-pure.test (:use #:cl) (:local-nicknames (#:br #:brotli-pure)) (:export #:run))
 (in-package #:brotli-pure.test)
 (defvar *p* 0) (defvar *f* 0)
@@ -259,6 +261,53 @@ EXPECT-NSYM, the description is a simple code of that many symbols."
         (ignore-errors (stream-ok-p (list (bytes-of 200 '(97 98)) (bytes-of 300 '(97 98 99))
                                           (bytes-of 400 '(1 2 3 4)) (bytes-of 50 '(120))))))))
 
+(defun test-distance-cache ()
+  "The stream encoder's copy of the decoder's last four distances: it spans
+meta-blocks, and a stored meta-block leaves it as it was."
+  (format t "~%stream distance cache (short codes across meta-blocks):~%")
+  (let* ((row (so "<tr><td class=\"name\">x</td><td class=\"qty\">1</td></tr>"))
+         (rows (lambda (seed n) (cat-octets (loop for i below n collect row collect (random-octets (+ seed i) 3)))))
+         (enc (br:make-stream-encoder :wbits 15))
+         (inputs (list (funcall rows 1 20) (random-octets 7 300) (funcall rows 30 20)
+                       (random-octets 8 200) (random-octets 9 100) (funcall rows 60 25)
+                       (so "") (funcall rows 90 5)))
+         (sent (mapcar (lambda (in) (br:compress-flush enc in)) inputs))
+         (stored (loop for in in inputs for out in sent
+                       count (and (plusp (length in)) (= (length out) (br::%stored-size (length in)))))))
+    (ok (format nil "~d of ~d flushes went stored" stored (length inputs)) (>= stored 2))
+    (ok "the cache moved off its initial distances"
+        (not (equalp (br::stream-encoder-ring enc) #(16 15 11 4 4))))
+    (ok "each prefix decodes, stored and compressed meta-blocks mixed"
+        (ignore-errors (stream-ok-p inputs)))
+    (ok "WBITS 10, the same mix" (ignore-errors (stream-ok-p inputs :wbits 10))))
+  (ok "a distance cache code for every short code (all 16 reachable)"
+      (let ((ring (make-array 5 :element-type 'fixnum :initial-contents '(16 15 11 4 4))))
+        (equal (loop for d in '(4 11 15 16 3 5 2 6 1 7 10 12 9 13 8 14)
+                     collect (br::%ring-code ring d))
+               (loop for c below 16 collect c))))
+  ;; Tiny flushes that repeat earlier text: some go stored although their
+  ;; compressed form used new distances, which the decoder then never sees.
+  (let ((stored-with-dist 0))
+    (dolist (wbits '(15 10))
+      (dotimes (seed 40)
+        (let* ((x (+ 1000 seed))
+               (text (text-octets seed 2000))
+               (inputs (loop repeat 60
+                             collect (let* ((n (1+ (mod (setf x (mod (+ (* x 69069) 1) 4294967296)) 24)))
+                                            (at (mod (ash x -8) (- 2000 n))))
+                                       (subseq text at (+ at n)))))
+               (enc (br:make-stream-encoder :wbits wbits)))
+          (dolist (in inputs)
+            (let ((before (copy-seq (br::stream-encoder-ring enc)))
+                  (out (br:compress-flush enc in)))
+              (when (and (plusp (length in)) (>= (length out) (br::%stored-size (length in)))
+                         (equalp before (br::stream-encoder-ring enc)))
+                (incf stored-with-dist))))
+          (unless (ignore-errors (stream-ok-p inputs :wbits wbits))
+            (ok (format nil "tiny repeating flushes, seed ~d, WBITS ~d" seed wbits) nil)))))
+    (ok (format nil "80 streams of 60 tiny repeating flushes (~d stored)" stored-with-dist) t))
+  )
+
 (defun run ()
   (setf *p* 0 *f* 0)
   (format t "~&=== brotli-pure offline gate ===~%")
@@ -267,6 +316,7 @@ EXPECT-NSYM, the description is a simple code of that many symbols."
   (test-stream)
   (test-code-lengths)
   (test-simple-codes)
+  (test-distance-cache)
   (format t "~%=== ~d passed, ~d failed ===~%" *p* *f*)
   (when (plusp *f*) (error "brotli-pure: ~d failures" *f*))
   t)

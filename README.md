@@ -50,8 +50,10 @@ chunked or server-sent events. `make-stream-encoder` starts one stream; each
 `compress-flush` returns a meta-block, byte-aligned with an empty metadata
 block as the reference's flush does, so a reader decodes every part as soon as
 it is sent. Matches reach back into earlier parts, up to the window you choose
-(`:wbits`, default 15), so repeated content across parts costs a few bytes. A
-part too small for its prefix codes to pay off goes as a stored meta-block.
+(`:wbits`, default 15), so repeated content across parts costs a few bytes.
+The decoder keeps its last four distances across parts, and so does the
+encoder: a copy at one of them costs a short code, or none. A part too small
+for its prefix codes to pay off goes as a stored meta-block.
 `compress-finish` ends the stream. Verified: each prefix of flushes decodes
 here and under node, python and the `brotli` CLI, at WBITS 10 and 15.
 
