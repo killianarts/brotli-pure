@@ -25,13 +25,21 @@
 
 (defstruct (bwr (:constructor make-bwr))
   (out (make-array 64 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
-  (acc 0 :type integer) (nbits 0 :type fixnum))
+  ;; Fewer than 8 bits wait here between calls, so ACC stays below 2^(7+N).
+  (acc 0 :type (unsigned-byte 62)) (nbits 0 :type fixnum))
 (defun wbits (w v n)
-  (setf (bwr-acc w) (logior (bwr-acc w) (ash (logand v (1- (ash 1 n))) (bwr-nbits w))))
-  (incf (bwr-nbits w) n)
-  (loop while (>= (bwr-nbits w) 8) do
-    (vector-push-extend (logand (bwr-acc w) #xff) (bwr-out w))
-    (setf (bwr-acc w) (ash (bwr-acc w) -8)) (decf (bwr-nbits w) 8)))
+  "Write the low N bits of V (N <= 32), LSB-first."
+  (declare (type bwr w) (type (integer 0 32) n) (type unsigned-byte v)
+           (optimize speed))
+  (let ((acc (logior (bwr-acc w) (ash (ldb (byte n 0) v) (bwr-nbits w))))
+        (nbits (+ (bwr-nbits w) n))
+        (out (bwr-out w)))
+    (declare (type (unsigned-byte 62) acc) (type fixnum nbits))
+    (loop while (>= nbits 8) do
+      (vector-push-extend (logand acc #xff) out)
+      (setf acc (ash acc -8)) (decf nbits 8))
+    (setf (bwr-acc w) acc (bwr-nbits w) nbits)
+    nil))
 (defun w-align (w)
   (when (plusp (bwr-nbits w))
     (vector-push-extend (logand (bwr-acc w) #xff) (bwr-out w))

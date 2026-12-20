@@ -16,7 +16,7 @@
 emitted MSB-first; DEFLATE canonical assignment)."
   (let ((count (make-array (1+ +max-bits+) :initial-element 0))
         (next (make-array (1+ +max-bits+) :initial-element 0))
-        (codes (make-array n :initial-element 0)))
+        (codes (make-array n :element-type 'fixnum :initial-element 0)))
     (dotimes (s n) (let ((l (aref lengths s))) (when (plusp l) (incf (aref count l)))))
     (let ((code 0))
       (loop for bits from 1 to +max-bits+ do
@@ -84,21 +84,39 @@ lengths to symbols by frequency (most frequent -> shortest)."
 
 ;;; ---- encoder tree (single-symbol -> simple code, else complex) --------
 
-(defstruct etree lengths codes single)
+;;; RCODES holds each code bit-reversed, so that writing it LSB-first (one
+;;; WBITS call) puts its bits in the stream MSB-first, as READ-HUFF reads them.
+(defstruct etree lengths rcodes single)
+
+(declaim (inline reverse-bits))
+(defun reverse-bits (code len)
+  "The low LEN bits of CODE in reverse order."
+  (declare (type (unsigned-byte 16) code) (type (integer 0 16) len))
+  (let ((r 0))
+    (declare (type (unsigned-byte 16) r))
+    (dotimes (i len r)
+      (setf r (logior (ash r 1) (logand (ash code (- i)) 1))))))
 
 (defun build-etree (freqs size maxbits)
   (let ((nz (loop for s below size when (plusp (aref freqs s)) collect s)))
     (if (<= (length nz) 1)
         (make-etree :single (if nz (first nz) 0))
-        (let ((lengths (build-code-lengths freqs size maxbits)))
-          (make-etree :lengths lengths :codes (canonical-codes lengths size))))))
+        (let* ((lengths (build-code-lengths freqs size maxbits))
+               (rcodes (canonical-codes lengths size)))
+          (declare (type (simple-array fixnum (*)) rcodes))
+          (dotimes (s size)
+            (setf (aref rcodes s) (reverse-bits (aref rcodes s) (aref lengths s))))
+          (make-etree :lengths lengths :rcodes rcodes)))))
 
 (defun emit-bits-msb (w code len)
-  (loop for i from (1- len) downto 0 do (b:wbits w (logand (ash code (- i)) 1) 1)))
+  "Write the low LEN bits of CODE, most significant first."
+  (b:wbits w (reverse-bits code len) len))
 
 (defun etree-emit (w et sym)
+  (declare (type fixnum sym))
   (unless (etree-single et)
-    (emit-bits-msb w (aref (etree-codes et) sym) (aref (etree-lengths et) sym))))
+    (b:wbits w (aref (the (simple-array fixnum (*)) (etree-rcodes et)) sym)
+             (aref (the simple-vector (etree-lengths et)) sym))))
 
 ;;; ---- prefix-code description writer (inverse of READ-PREFIX-CODE) ------
 
@@ -161,13 +179,14 @@ each symbol length emitted directly (no 16/17 repeats)."
     (+ (* cell 64) (ash (- icode (* ir 8)) 3) (- ccode (* cr 8)))))
 
 (defun encode-distance (d)
-  "Distance D (>=1) -> (values dcode dextra-val dextra-bits) for NPOSTFIX=NDIRECT=0."
-  (loop for nbits from 1 do
-    (dotimes (b 2)
-      (let ((offset (- (ash (+ 2 b) nbits) 4)))
-        (when (<= (1+ offset) d (+ offset (ash 1 nbits)))
-          (return-from encode-distance
-            (values (+ 16 (* 2 (1- nbits)) b) (- d offset 1) nbits)))))))
+  "Distance D (>=1) -> (values dcode dextra-val dextra-bits) for NPOSTFIX=NDIRECT=0.
+With x = D + 3, the top two bits of x are 1 and the code's bit B, and the
+NBITS bits below them are the extra bits (RFC 7932 section 4)."
+  (declare (type (integer 1 #.(ash 1 26)) d))
+  (let* ((x (+ d 3))
+         (nbits (- (integer-length x) 2))
+         (b (logand (ash x (- nbits)) 1)))
+    (values (+ 16 (* 2 (1- nbits)) b) (ldb (byte nbits 0) x) nbits)))
 
 ;;; ---- LZ77 (greedy hash-chain match finder) ----------------------------
 
@@ -187,9 +206,11 @@ marks a trailing insert-only command."
   (let* ((n (length data)) (min-match 4))
     (if (< n min-match)
         (if (zerop n) '() (list (list n 0 0 0)))
-        (let* ((hbits 17) (hmask (1- (ash 1 hbits)))
-               (head (make-array (ash 1 hbits) :initial-element -1))
-               (prev (make-array n :initial-element -1))
+        ;; A hash table about twice the input, up to 2^17 heads: a small
+        ;; input doesn't pay for a large table.
+        (let* ((hbits (max 10 (min 17 (1+ (integer-length n))))) (hmask (1- (ash 1 hbits)))
+               (head (make-array (ash 1 hbits) :element-type 'fixnum :initial-element -1))
+               (prev (make-array n :element-type 'fixnum :initial-element -1))
                (cmds '()) (lit-start 0) (p 0) (max-chain 128) (last (- n min-match)))
           (flet ((ins (q) (let ((h (%hash4 data q hmask)))
                             (setf (aref prev q) (aref head h) (aref head h) q))))
@@ -220,10 +241,12 @@ marks a trailing insert-only command."
 (defun plan-commands (cmds)
   "Turn raw LZ77 commands into CMDRECs and tally literal/command/distance freqs.
 Returns (values records litfreq cmdfreq distfreq)."
-  (let ((litfreq (make-array 256 :initial-element 0))
-        (cmdfreq (make-array 704 :initial-element 0))
-        (distfreq (make-array 64 :initial-element 0))
+  (let ((litfreq (make-array 256 :element-type 'fixnum :initial-element 0))
+        (cmdfreq (make-array 704 :element-type 'fixnum :initial-element 0))
+        (distfreq (make-array 64 :element-type 'fixnum :initial-element 0))
+        (data *cmpdata*)
         (recs '()) (last-dist 0))
+    (declare (type b:octets data) (type fixnum last-dist))
     (dolist (c cmds)
       (destructuring-bind (ins lit-start cpy dist) c
         (multiple-value-bind (icode ixv ixb) (length-code ins +ins-base+ +ins-bits+)
@@ -232,8 +255,8 @@ Returns (values records litfreq cmdfreq distfreq)."
                 (if copyp (length-code cpy +cpy-base+ +cpy-bits+) (values 0 0 0))
               (let ((csym (cmd-symbol icode ccode)) (dcode 0) (dxv 0) (dxb 0) (has-dist nil))
                 (incf (aref cmdfreq csym))
-                (loop for i from lit-start below (+ lit-start ins)
-                      do (incf (aref litfreq (aref *cmpdata* i))))
+                (loop for i of-type fixnum from lit-start below (+ lit-start ins)
+                      do (incf (aref litfreq (aref data i))))
                 (when copyp
                   (setf has-dist t)
                   (if (= dist last-dist)
