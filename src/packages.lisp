@@ -6,4 +6,6 @@
 (defpackage #:brotli-pure
   (:use #:cl)
   (:local-nicknames (#:b #:brotli-pure.bitio))
-  (:export #:decompress #:compress #:brotli-error))
+  (:export #:decompress #:compress #:brotli-error
+           ;; streaming compression, flushed on demand
+           #:stream-encoder #:make-stream-encoder #:compress-flush #:compress-finish))

@@ -45,6 +45,16 @@ competitive with reference quality-5. It uses a single literal/command/distance
 tree (no block splitting or context modeling), so it trades some ratio for
 simplicity; correctness and interop come first.
 
+**Streaming encoder** ✅ — for a response that is sent in parts, such as HTTP
+chunked or server-sent events. `make-stream-encoder` starts one stream; each
+`compress-flush` returns a meta-block, byte-aligned with an empty metadata
+block as the reference's flush does, so a reader decodes every part as soon as
+it is sent. Matches reach back into earlier parts, up to the window you choose
+(`:wbits`, default 15), so repeated content across parts costs a few bytes. A
+part too small for its prefix codes to pay off goes as a stored meta-block.
+`compress-finish` ends the stream. Verified: each prefix of flushes decodes
+here and under node, python and the `brotli` CLI, at WBITS 10 and 15.
+
 ## Layout
 
 ```
@@ -56,6 +66,7 @@ src/
   decompress  compressed meta-block decoder (commands, contexts, distances)
   brotli      stream framing, uncompressed meta-blocks, compress-stored
   encode      compressed encoder: LZ77 + length-limited Huffman
+  stream      streaming encoder: one stream, flushed on demand
 data/
   dictionary.bin   the brotli static dictionary (122,784 bytes), vendored
 inspect/
@@ -72,12 +83,18 @@ bin/
 (asdf:load-system "brotli-pure")
 (brotli-pure:decompress <octets of a br stream>)  ; => octets   (full decoder)
 (brotli-pure:compress   <octets>)                 ; => brotli stream (LZ77 + Huffman)
+
+;; streaming: send each part as it is ready
+(let ((enc (brotli-pure:make-stream-encoder :wbits 15)))
+  (send (brotli-pure:compress-flush enc part-1))   ; header + a meta-block
+  (send (brotli-pure:compress-flush enc part-2))   ; a meta-block
+  (send (brotli-pure:compress-finish enc)))        ; the empty last meta-block
 ```
 
 ## Tests
 
 ```sh
-bin/test                  # the offline gate: 44 reference vectors + round trips; about a second
+bin/test                  # the offline gate: 44 reference vectors, round trips, streams; about a second
 inspect/differential.sh   # by hand: 240 fresh reference streams, and ours through node + python
 ```
 

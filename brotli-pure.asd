@@ -17,7 +17,8 @@
                              (:file "dict")      ; static dictionary load + transform application
                              (:file "decompress"); compressed meta-block decoder (commands/contexts/distances)
                              (:file "brotli")    ; stream framing + uncompressed meta-blocks (+ dispatch)
-                             (:file "encode"))))   ; compressed encoder (LZ77 + Huffman)
+                             (:file "encode")    ; compressed encoder (LZ77 + Huffman)
+                             (:file "stream"))))   ; streaming encoder with per-call flush
   :in-order-to ((test-op (test-op "brotli-pure/test"))))
 
 (defsystem "brotli-pure/test"
